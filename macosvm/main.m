@@ -2,6 +2,18 @@
 
 #import "VMInstance.h"
 
+/* Virtualization.framework's VNC server is private API, looked up at run time. */
+@protocol MacosvmVNCServer <NSObject>
+- (instancetype) initWithPort: (unsigned short) port queue: (dispatch_queue_t) queue securityConfiguration: (id) config;
+- (void) setVirtualMachine: (VZVirtualMachine*) vm;
+- (void) setDelegate: (id) delegate;
+- (void) start;
+@end
+
+@protocol MacosvmVNCAuthentication <NSObject>
+- (instancetype) initWithPassword: (NSString*) password;
+@end
+
 static const char *version = "0.2-4";
 
 @interface App : NSObject <NSApplicationDelegate, NSWindowDelegate, VZVirtualMachineDelegate> {
@@ -12,6 +24,8 @@ static const char *version = "0.2-4";
     VMSpec *spec;
     NSTimer *installProgressTimer;
     int tick;
+    int vncPort; /* -1 = no VNC server, 0 = any free port */
+    id<MacosvmVNCServer> vncServer;
 }
 
 @property BOOL useGUI;
@@ -38,6 +52,8 @@ static const char *version = "0.2-4";
 #endif
     tick = 0;
     installProgressTimer = nil;
+    vncPort = -1;
+    vncServer = nil;
     return self;
 }
 
@@ -139,6 +155,45 @@ attachmentWasDisconnectedWithError:(NSError *)error {
 #endif
 }
 
+/* _VZVNCServerDelegate, called on the server's queue. Without a delegate a failure to listen
+   (e.g. the port is in use) is silent: the server just never gets a port. */
+- (void) _vncServer: (id) server didStartListeningOnPort: (unsigned short) port {
+    printf("INFO: VNC server listening on port %u\n", (unsigned) port);
+    fflush(stdout);
+}
+
+- (void) _vncServer: (id) server didFailWithError: (NSError*) err {
+    fprintf(stderr, "ERROR: VNC server failed: %s\n", [[err description] UTF8String]);
+    /* like terminate:, but with a non-zero exit status (cleanup removes ephemeral clones) */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cleanup();
+        exit(1);
+    });
+}
+
+- (void) startVNC {
+    Class serverClass = NSClassFromString(@"_VZVNCServer");
+    if (!serverClass || ![serverClass instancesRespondToSelector:@selector(initWithPort:queue:securityConfiguration:)])
+        @throw [NSException exceptionWithName:@"VNCError" reason:@"this macOS has no Virtualization.framework VNC server" userInfo:nil];
+
+    /* the server listens on all interfaces, so a password is required (checked in main) */
+    const char *password = getenv("MACOSVM_VNC_PASSWORD");
+    id security = [(id<MacosvmVNCAuthentication>)[NSClassFromString(@"_VZVNCAuthenticationSecurityConfiguration") alloc]
+                      initWithPassword: [NSString stringWithUTF8String: password]];
+    if (!security)
+        @throw [NSException exceptionWithName:@"VNCError" reason:@"cannot create the VNC security configuration" userInfo:nil];
+
+    /* the server talks to the VM, so it shares the VM's queue */
+    vncServer = [(id<MacosvmVNCServer>)[serverClass alloc] initWithPort: (unsigned short) vncPort
+                                                                  queue: vm->queue
+                                                  securityConfiguration: security];
+    dispatch_sync(vm->queue, ^{
+        [self->vncServer setDelegate: self];
+        [self->vncServer setVirtualMachine: self->vm.virtualMachine];
+        [self->vncServer start];
+    });
+}
+
 - (void) createVM: (id) dummy {
     @try {
         NSLog(@"Creating instance ...");
@@ -237,6 +292,8 @@ attachmentWasDisconnectedWithError:(NSError *)error {
             });
         } else {
 #endif
+            if (vncPort >= 0)
+                [self startVNC];
             NSLog(@"Starting instance...");
             [vm start];
 #ifdef MACOS_GUEST
@@ -373,7 +430,7 @@ int main(int ac, char**av) {
 
     /* options that require an argument so we can skip them */
     const char *multi_options[] = {
-        "--restore", "--vol", "--disk", "--usb", "--aux", "--initrd", "--net", "--save", "--mac", "--script", "--pid-file", 0
+        "--restore", "--vol", "--disk", "--usb", "--aux", "--initrd", "--net", "--save", "--mac", "--script", "--pid-file", "--vnc", 0
     };
     /* in retrospect this was a bad idea, but we have to find the config file
        first since we want the options to override the contents of the config
@@ -471,6 +528,25 @@ int main(int ac, char**av) {
 	    }
 	    if (!strcmp(av[i], "--recovery")) {
 		spec->use_recovery = YES; continue;
+	    }
+	    if (!strcmp(av[i], "--vnc")) {
+		char *end;
+		long port;
+		if (++i >= ac) {
+		    fprintf(stderr, "ERROR: %s missing port\n", av[i-1]);
+		    return 1;
+		}
+		port = strtol(av[i], &end, 10);
+		if (*end || port < 0 || port > 65535) {
+		    fprintf(stderr, "ERROR: invalid VNC port '%s'\n", av[i]);
+		    return 1;
+		}
+		if (!getenv("MACOSVM_VNC_PASSWORD") || !*getenv("MACOSVM_VNC_PASSWORD")) {
+		    fprintf(stderr, "ERROR: %s requires a password in MACOSVM_VNC_PASSWORD\n", av[i-1]);
+		    return 1;
+		}
+		main->vncPort = (int) port;
+		continue;
 	    }
 	    if (!strcmp(av[i], "--mac")) {
                 if (++i >= ac) {
@@ -703,6 +779,7 @@ int main(int ac, char**av) {
            [--aux <path>]\n [--vol <path>[,ro][,{name=<name>|automount}]]\n\
            [--net <spec>] [--mac <addr>] [-c <cpus>] [-r <ram>]\n\
            [--no-serial] [--pty] [--pid-file <path>] [--script <cmd>]\n\
+           [--vnc <port>]\n\
            <config.json>\n\
         %s --version\n\
         %s -h\n\
@@ -722,6 +799,11 @@ int main(int ac, char**av) {
 \n\
  Note that the --mac option is special and will override the first interface\n\
  from the configuration file and/or --net (typically used with --ephemeral).\n\
+\n\
+ --vnc starts Virtualization.framework's VNC server (private API, experimental) on\n\
+ <port> on all interfaces (0 = any free port, reported on stdout), with the\n\
+ password from the MACOSVM_VNC_PASSWORD environment variable (required).\n\
+ Not used with --restore.\n\
 \n\
  Examples:\n\
  # create a new VM with 32Gb disk image and macOS 12:\n\
